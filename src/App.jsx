@@ -1455,6 +1455,22 @@ function emptyGkStats() {
   return o;
 }
 
+// Giocatori trasferiti: restano in anagrafica (storico) ma non fanno più parte dell'organico
+function activePlayers(list) {
+  return (list || []).filter((p) => !p.transferred);
+}
+
+function TransferStamp({ className = "" }) {
+  return (
+    <span
+      className={`pointer-events-none select-none inline-block rounded-md border-2 border-rose-500 text-rose-500 font-extrabold uppercase tracking-widest px-2 py-0.5 text-[11px] sm:text-xs ${className}`}
+      style={{ transform: "rotate(-12deg)", backgroundColor: "rgba(15,23,42,0.55)" }}
+    >
+      Trasferito
+    </span>
+  );
+}
+
 function computePlayerStats(playerId, trainings, matches) {
   const t = trainings || [];
   const m = matches || [];
@@ -2633,6 +2649,8 @@ export default function FootballClubApp() {
           <Dashboard
             season={activeSeason}
             library={library}
+            updateSeason={updateActiveSeason}
+            showToast={showToast}
             onGoTo={setTab}
             onGoToPlayersBoard={() => {
               setPlayersView("board");
@@ -2848,8 +2866,63 @@ function SeasonSwitcher({ seasons, activeSeasonId, onSwitch, onCreate }) {
    DASHBOARD
    ============================================================ */
 
-function Dashboard({ season, library, onGoTo, onGoToPlayersBoard }) {
-  const players = season.players || [];
+function Dashboard({ season, library, updateSeason, showToast, onGoTo, onGoToPlayersBoard }) {
+  const allPlayers = season.players || [];
+  const players = activePlayers(allPlayers);
+  const transferredPlayers = allPlayers.filter((p) => p.transferred);
+  const [showTransfer, setShowTransfer] = useState(false);
+  const [transferForm, setTransferForm] = useState({ playerId: "", date: todayISO(), to: "" });
+
+  function openTransfer() {
+    setTransferForm({ playerId: "", date: todayISO(), to: "" });
+    setShowTransfer(true);
+  }
+
+  function confirmTransfer() {
+    const { playerId, date, to } = transferForm;
+    if (!playerId || !date) return;
+    const name = allPlayers.find((p) => p.id === playerId)?.name || "Giocatore";
+    updateSeason((s) => {
+      const lineup = s.lineup
+        ? {
+            ...s.lineup,
+            assignments: Object.fromEntries(Object.entries(s.lineup.assignments || {}).filter(([, v]) => v !== playerId)),
+            bench: (s.lineup.bench || []).filter((x) => x !== playerId),
+          }
+        : s.lineup;
+      return {
+        players: (s.players || []).map((p) => (p.id === playerId ? { ...p, transferred: true, transferDate: date, transferTo: to.trim() } : p)),
+        // Allenamenti dalla data di trasferimento in poi: il giocatore esce dalle presenze
+        trainings: (s.trainings || []).map((t) => {
+          if (!t.attendance || !(playerId in t.attendance) || !(t.date >= date)) return t;
+          const att = { ...t.attendance };
+          delete att[playerId];
+          return { ...t, attendance: att };
+        }),
+        // Partite ancora da disputare: esce dai convocati
+        matches: (s.matches || []).map((m) =>
+          m.status === "Programmata" && m.date >= date && (m.convocati || []).includes(playerId)
+            ? { ...m, convocati: m.convocati.filter((x) => x !== playerId) }
+            : m
+        ),
+        lineup,
+      };
+    });
+    setShowTransfer(false);
+    showToast?.(`${name} trasferito: non fa più parte dell'organico`);
+  }
+
+  function reinstatePlayer(playerId) {
+    const name = allPlayers.find((p) => p.id === playerId)?.name || "Giocatore";
+    updateSeason((s) => ({
+      players: (s.players || []).map((p) => {
+        if (p.id !== playerId) return p;
+        const { transferred, transferDate, transferTo, ...rest } = p;
+        return rest;
+      }),
+    }));
+    showToast?.(`${name} reintegrato in organico`);
+  }
   const trainings = [...(season.trainings || [])].sort((a, b) => new Date(a.date) - new Date(b.date));
   const matches = [...(season.matches || [])].sort((a, b) => new Date(a.date) - new Date(b.date));
 
@@ -3056,6 +3129,70 @@ function Dashboard({ season, library, onGoTo, onGoToPlayersBoard }) {
           </Card>
         </button>
       </div>
+
+      {/* TRASFERIMENTI */}
+      <Card className="p-5">
+        <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
+          <div className="flex items-center gap-2">
+            <div className="w-9 h-9 rounded-xl bg-rose-500/15 flex items-center justify-center">
+              <ArrowLeftRight className="w-4.5 h-4.5 text-rose-400" />
+            </div>
+            <p className="text-[11px] font-semibold tracking-widest text-rose-400 uppercase">Trasferimenti</p>
+          </div>
+          <Button variant="secondary" onClick={openTransfer} disabled={players.length === 0}>
+            <ArrowLeftRight className="w-4 h-4" /> Trasferisci giocatore
+          </Button>
+        </div>
+        {transferredPlayers.length === 0 ? (
+          <p className="text-sm text-slate-500">Nessun giocatore trasferito.</p>
+        ) : (
+          <div className="divide-y divide-white/5">
+            {transferredPlayers.map((p) => (
+              <div key={p.id} className="flex items-center justify-between gap-3 py-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <img src={playerAvatar(p)} alt={p.name} className="w-8 h-8 rounded-full bg-slate-800 object-cover shrink-0 opacity-60" />
+                  <div className="min-w-0">
+                    <p className="text-sm text-slate-300 truncate">{p.name}</p>
+                    <p className="text-[11px] text-slate-500">
+                      {p.transferDate ? formatDate(p.transferDate) : ""}
+                      {p.transferTo ? ` · ${p.transferTo}` : ""}
+                    </p>
+                  </div>
+                </div>
+                <button onClick={() => reinstatePlayer(p.id)} className="text-[11px] text-emerald-400 hover:underline shrink-0">
+                  Reintegra
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      <Modal open={showTransfer} onClose={() => setShowTransfer(false)} title="Trasferisci giocatore">
+        <Field label="Giocatore">
+          <select className={inputClass} value={transferForm.playerId} onChange={(e) => setTransferForm({ ...transferForm, playerId: e.target.value })}>
+            <option value="">Seleziona…</option>
+            {sortPlayersByRole(players).map((p) => (
+              <option key={p.id} value={p.id}>{p.number != null ? `${p.number} · ` : ""}{p.name} — {p.role}</option>
+            ))}
+          </select>
+        </Field>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Data trasferimento">
+            <input type="date" className={inputClass} value={transferForm.date} onChange={(e) => setTransferForm({ ...transferForm, date: e.target.value })} />
+          </Field>
+          <Field label="Nuova società (facoltativo)">
+            <input className={inputClass} value={transferForm.to} onChange={(e) => setTransferForm({ ...transferForm, to: e.target.value })} placeholder="Es. Sampdoria" />
+          </Field>
+        </div>
+        <p className="text-[11px] text-slate-500 mb-4">
+          Dalla data indicata il giocatore esce dall'organico: non risulta più disponibile, viene tolto dagli allenamenti da quella data in poi e dalle convocazioni delle partite ancora da giocare. Lo storico passato resta invariato.
+        </p>
+        <div className="flex gap-2 justify-end">
+          <Button variant="secondary" onClick={() => setShowTransfer(false)}>Annulla</Button>
+          <Button onClick={confirmTransfer} disabled={!transferForm.playerId || !transferForm.date}>Conferma trasferimento</Button>
+        </div>
+      </Modal>
 
       {/* NEXT EVENTS */}
       <div className="grid lg:grid-cols-2 gap-4">
@@ -3491,13 +3628,15 @@ function PlayersSection({ season, updateSeason, showToast, view, setView, jumpTo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jumpToPlayerId]);
 
-  const filtered = sortPlayersByRole(
+  const filteredAll = sortPlayersByRole(
     players.filter((p) => {
       const matchesSearch = p.name.toLowerCase().includes(search.toLowerCase());
       const matchesRole = roleFilter === "Tutti" || p.role === roleFilter;
       return matchesSearch && matchesRole;
     })
   );
+  // I trasferiti vengono mostrati in fondo, con il timbro
+  const filtered = [...filteredAll.filter((p) => !p.transferred), ...filteredAll.filter((p) => p.transferred)];
 
   function addPlayer(playerData) {
     updateSeason((s) => ({ players: [...(s.players || []), { ...playerData, id: uid("player") }] }));
@@ -3526,13 +3665,13 @@ function PlayersSection({ season, updateSeason, showToast, view, setView, jumpTo
 
   const [showUnavailable, setShowUnavailable] = useState(false);
   const [showCompare, setShowCompare] = useState(false);
-  const unavailablePlayers = players.filter((p) => ["Infortunato", "Squalificato", "In dubbio"].includes(p.medicalStatus));
+  const unavailablePlayers = activePlayers(players).filter((p) => ["Infortunato", "Squalificato", "In dubbio"].includes(p.medicalStatus));
 
   return (
     <div>
       <SectionTitle
         eyebrow="Anagrafica"
-        title={`Giocatori (${players.length}/30)`}
+        title={`Giocatori (${activePlayers(players).length}/30)`}
         icon={Users}
         action={
           <div className="flex gap-2 flex-wrap">
@@ -3613,9 +3752,14 @@ function PlayersSection({ season, updateSeason, showToast, view, setView, jumpTo
             return (
             <Card
               key={p.id}
-              className="p-3 sm:p-4 hover:border-emerald-500/40 transition-colors h-full flex flex-col items-center text-center relative"
+              className={`p-3 sm:p-4 hover:border-emerald-500/40 transition-colors h-full flex flex-col items-center text-center relative ${p.transferred ? "opacity-60" : ""}`}
               style={{ backgroundColor: ROLE_CARD_BG[p.role] }}
             >
+              {p.transferred && (
+                <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
+                  <TransferStamp className="text-sm sm:text-base" />
+                </div>
+              )}
               {p.birthDate && (
                 <span
                   className="absolute top-2 left-2 rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] font-semibold text-slate-300"
@@ -3768,7 +3912,8 @@ function PlayersBoard({ players, trainings, matches, onSelect }) {
   if (players.length === 0) {
     return <EmptyState icon={Users} text="Nessun giocatore trovato." />;
   }
-  const sorted = sortPlayersByRole(players);
+  const sortedAll = sortPlayersByRole(players);
+  const sorted = [...sortedAll.filter((p) => !p.transferred), ...sortedAll.filter((p) => p.transferred)];
   return (
     <div className="overflow-auto rounded-2xl border border-white/10" style={{ maxHeight: "72vh" }}>
       <table className="w-full text-sm">
@@ -3800,7 +3945,7 @@ function PlayersBoard({ players, trainings, matches, onSelect }) {
           {sorted.map((p) => {
             const s = computePlayerStats(p.id, trainings, matches);
             return (
-              <tr key={p.id} onClick={() => onSelect(p)} className="border-t border-white/5 hover:bg-white/5 cursor-pointer">
+              <tr key={p.id} onClick={() => onSelect(p)} className={`border-t border-white/5 hover:bg-white/5 cursor-pointer ${p.transferred ? "opacity-50" : ""}`}>
                 <td className="px-3 py-2.5 font-bold text-emerald-400">{p.number ?? "-"}</td>
                 <td className="px-3 py-2.5">
                   <div className="flex items-center gap-2">
@@ -3809,6 +3954,7 @@ function PlayersBoard({ players, trainings, matches, onSelect }) {
                       <p className="text-slate-200 font-medium truncate">{p.name}</p>
                       <p className="text-[10px] text-slate-500">{p.role}</p>
                     </div>
+                    {p.transferred && <TransferStamp className="!text-[9px] !px-1 !py-0 shrink-0" />}
                   </div>
                 </td>
                 <td className="px-2 py-2.5 text-center bg-emerald-500/10 text-emerald-400 font-bold">{s.presenze}</td>
@@ -4205,6 +4351,17 @@ function PlayerDetail({ player, onUpdate, onDelete, onClose, trainings, matches 
         ))}
       </div>
 
+      {player.transferred && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 mb-4 flex items-center gap-3">
+          <TransferStamp />
+          <p className="text-sm text-rose-200">
+            Non fa più parte dell'organico
+            {player.transferDate ? ` dal ${formatDate(player.transferDate)}` : ""}
+            {player.transferTo ? ` · passato a ${player.transferTo}` : ""}. Non compare tra i disponibili, nei futuri allenamenti e nelle future convocazioni.
+          </p>
+        </div>
+      )}
+
       {confirmDelete && (
         <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 mb-4 flex items-center justify-between gap-2">
           <p className="text-sm text-rose-300">Rimuovere definitivamente questo giocatore dalla rosa?</p>
@@ -4477,7 +4634,7 @@ function TrainingsSection({ season, updateSeason, library, updateLibrary, showTo
   function addTraining(data) {
     // Tutti i giocatori vengono impostati di default come "Presente"
     const attendance = {};
-    players.forEach((p) => (attendance[p.id] = "Presente"));
+    activePlayers(players).forEach((p) => (attendance[p.id] = "Presente"));
     updateSeason((s) => ({ trainings: [...(s.trainings || []), { ...data, id: uid("training"), attendance }] }));
     setShowAdd(false);
     showToast("Allenamento creato — presenze impostate su Presente per tutti");
@@ -6298,7 +6455,7 @@ function TrainingDetail({ training, players, focusTecnici, onUpdate, onDelete })
         <EmptyState icon={Users} text="Aggiungi giocatori alla rosa per registrare le presenze." />
       ) : (
         <div className="space-y-2 overflow-y-auto pr-1" style={{ maxHeight: "45vh" }}>
-          {players.map((p) => (
+          {players.filter((p) => !p.transferred || attendance[p.id] != null).map((p) => (
             <div key={p.id} className="flex items-center justify-between gap-3 rounded-xl border border-white/10 p-2.5">
               <div className="flex items-center gap-2.5 min-w-0">
                 <img src={playerAvatar(p)} alt={p.name} className="w-9 h-9 rounded-full bg-slate-800 object-cover" />
@@ -6667,7 +6824,7 @@ function MatchesSection({ season, updateSeason, showToast }) {
       )}
 
       <Modal open={showAdd} onClose={() => setShowAdd(false)} title="Programma Partita" wide>
-        <MatchForm onSubmit={addMatch} onCancel={() => setShowAdd(false)} tournamentNames={tournamentNames} players={players} teamColors={{ primary: season.colorPrimary, secondary: season.colorSecondary }} teamName={season.teamName} />
+        <MatchForm onSubmit={addMatch} onCancel={() => setShowAdd(false)} tournamentNames={tournamentNames} players={activePlayers(players)} teamColors={{ primary: season.colorPrimary, secondary: season.colorSecondary }} teamName={season.teamName} />
       </Modal>
 
       <Modal open={!!selected} onClose={() => setSelected(null)} title={selected ? `vs ${selected.opponent}` : ""} wide>
@@ -7165,7 +7322,7 @@ function MatchDetail({ match, players, onUpdate, onDelete, onClose, teamColors, 
       <MatchForm
         initial={{ ...match }}
         tournamentNames={tournamentNames}
-        players={players}
+        players={players.filter((p) => !p.transferred || (match.convocati || []).includes(p.id))}
         teamColors={teamColors}
         teamName={teamName}
         onCancel={() => setEditing(false)}
@@ -8362,7 +8519,7 @@ function FormationsSection({ season, updateSeason, library, updateLibrary, showT
         open={!!picker}
         onClose={() => setPicker(null)}
         title={picker?.kind === "bench" ? "Aggiungi riserva" : "Scegli giocatore"}
-        players={players}
+        players={activePlayers(players)}
         excludedIds={assignedIds}
         currentId={picker?.currentId}
         suggestedRole={picker?.suggestedRole}
